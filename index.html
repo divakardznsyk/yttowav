@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yt to wav</title>
+<style>body{font:18px system-ui;max-width:32em;margin:2em auto;padding:0 1em}input,button{font:inherit;width:100%;box-sizing:border-box;margin:.4em 0;padding:.6em}</style>
+<form id="f">
+  <input id="token" type="password" placeholder="Apify token (once per device)" aria-label="Apify token" required>
+  <input id="url" type="url" placeholder="YouTube video or playlist link" aria-label="YouTube link" required>
+  <button>Download WAV</button>
+</form>
+<p id="log" role="status"></p>
+<div id="files"></div>
+<script>
+const API = 'https://api.apify.com/v2';
+const $ = id => document.getElementById(id);
+const clean = s => String(s || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '').trim().slice(0, 150);
+try { $('token').value = localStorage.token || ''; } catch {}
+
+async function get(url, options = {}) {
+  // the token goes only to Apify, never to thumbnail hosts
+  if (url.startsWith(API + '/')) options.headers = { ...options.headers, Authorization: 'Bearer ' + $('token').value.trim() };
+  const r = await fetch(url, options);
+  if (!r.ok) throw new Error(r.status === 401 ? 'Wrong Apify token.' : r.status === 402 ? 'Apify credit is used up.' : 'Request failed (' + r.status + ').');
+  return r;
+}
+
+function save(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = a.textContent = name;
+  $('files').append(a, document.createElement('br')); // stays tappable if the phone blocks auto-download
+  a.click();
+}
+
+$('f').onsubmit = async e => {
+  e.preventDefault();
+  const button = e.target.querySelector('button');
+  const say = t => $('log').textContent = t;
+  button.disabled = true;
+  $('files').textContent = '';
+  try {
+    try { localStorage.token = $('token').value.trim(); } catch {}
+    const link = $('url').value.trim();
+    say('Starting...');
+    let { data: run } = await (await get(API + '/acts/khadinakbar~youtube-to-mp3-downloader/runs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoUrls: [{ url: link }], audioFormat: 'wav',
+        includePlaylist: new URL(link).pathname === '/playlist',
+        maxResults: 200, maxFileSizeMb: 500
+      })
+    })).json();
+    while (['READY', 'RUNNING', 'TIMING-OUT', 'ABORTING'].includes(run.status)) {
+      say('Converting... keep this page open.');
+      ({ data: run } = await (await get(API + '/actor-runs/' + run.id + '?waitForFinish=30')).json());
+    }
+    // read results even after a failed run: finished tracks are already paid for
+    const items = await (await get(API + '/datasets/' + run.defaultDatasetId + '/items')).json();
+    let done = 0, failed = [];
+    for (const t of items) {
+      try {
+        if (t.status !== 'success') throw new Error(t.error || t.status);
+        say('Saving ' + (done + 1) + ' of ' + items.length);
+        const name = clean((t.artist ? t.artist + ' - ' : '') + t.title) || 'track';
+        save(await (await get(t.downloadUrl)).blob(), name + '.wav');
+        done++;
+        const id = String(t.videoUrl).match(/(?:v=|youtu\.be\/|shorts\/)([\w-]{11})/)?.[1];
+        const art = t.thumbnail || (id && 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg');
+        if (art) await get(art).then(r => r.blob()).then(b => save(b, name + '.jpg')).catch(() => failed.push(name + ' (cover art only)'));
+      } catch (err) { failed.push((t.title || t.videoUrl) + ': ' + err.message); }
+    }
+    say('Saved ' + done + ' track(s).' + (failed.length ? ' Problems: ' + failed.join('; ') : '') + (run.status === 'SUCCEEDED' ? '' : ' Run ended: ' + run.status));
+  } catch (err) { say(err.message); }
+  button.disabled = false;
+};
+</script>
